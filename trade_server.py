@@ -1639,29 +1639,31 @@ def _filter_lines_for_symbol(lines: list[str], symbol: Optional[str]) -> list[st
 
 
 def _clean_buylow_hold(line: str, symbol: str = "") -> str:
-    """Make the HOLD line short enough for the iPhone card."""
+    """Return a short one-line reason for the iPhone card."""
     s = (line or "").strip()
     if not s:
         return ""
 
     sym = (symbol or "").strip().upper()
 
-    # Remove the noisy prefix but preserve the useful reason.
+    # Remove noisy prefixes while preserving the decision reason.
     s = re.sub(r"^\[HOLD\]\s*", "", s, flags=re.IGNORECASE)
     if sym:
         s = re.sub(rf"^{re.escape(sym)}\s*", "", s, flags=re.IGNORECASE)
 
-    # Preferred format: '[HOLD] QQQ strict-atr: ask 658.33 > target 625.36.'
     s = s.replace("strict-atr:", "")
 
-    # Headline fallback format: 'QQQ ask=... target=... -> hold'. Keep it short.
-    if "-> hold" in s.lower():
-        ask_match = re.search(r"ask=([0-9.]+)", s, flags=re.IGNORECASE)
-        target_match = re.search(r"target=([0-9.]+)", s, flags=re.IGNORECASE)
-        if ask_match and target_match:
-            s = f"ask {ask_match.group(1)} > target {target_match.group(1)}"
+    # Format examples:
+    #   ask 658.33 > target 625.36  ->  658.33 → 625.36
+    #   ask=658.33 target=625.36 -> hold  ->  658.33 → 625.36
+    ask_match = re.search(r"ask[=\s]+([0-9.]+)", s, flags=re.IGNORECASE)
+    target_match = re.search(r"target[=\s]+([0-9.]+)", s, flags=re.IGNORECASE)
+    if ask_match and target_match:
+        s = f"{ask_match.group(1)} → {target_match.group(1)}"
 
     s = re.sub(r"\s+", " ", s).strip(" .")
+    if len(s) > 44:
+        s = s[:41].rstrip() + "…"
     return s
 
 
@@ -1686,42 +1688,107 @@ def _pick_last_hold_like(lines: list[str], symbol: Optional[str] = None) -> str:
     return ""
 
 
+def _simple_buylow_status(raw_status: str) -> str:
+    """Map raw log status into the four iPhone statuses."""
+    s = (raw_status or "").upper()
+    if s in {"BUY", "BUY_SIGNAL", "TRIGGER", "TRIGGER_BUY", "PREVIEW"}:
+        return "READY"
+    if s in {"CAP", "SPREAD_BLOCK", "SKIP", "BLOCKED"}:
+        return "BLOCKED"
+    if s in {"WARN", "ERROR", "CHECK"}:
+        return "CHECK"
+    return "WAIT"
+
+
+def _short_blocked_reason(summary_lines: list[str]) -> str:
+    cap = _pick_last(summary_lines, ["[CAP]"])
+    spread = _pick_last(summary_lines, ["[SPREAD-BLOCK]"])
+    skip = _pick_last(summary_lines, ["[SKIP]"])
+    raw = spread or cap or skip
+    if not raw:
+        return "Blocked"
+    raw = re.sub(r"^\[(CAP|SPREAD-BLOCK|SKIP)\]\s*", "", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\s+", " ", raw).strip(" .")
+    if len(raw) > 44:
+        raw = raw[:41].rstrip() + "…"
+    return raw or "Blocked"
+
+
+def _short_check_reason(summary_lines: list[str]) -> str:
+    warn = _pick_last(summary_lines, ["[WARN]"])
+    if not warn:
+        return "Check logs"
+    if "HTTPSConnectionPool" in warn or "Read timed out" in warn or "timed out" in warn.lower():
+        return "API timeout"
+    warn = re.sub(r"^\[WARN\]\s*", "", warn, flags=re.IGNORECASE)
+    warn = re.sub(r"\s+", " ", warn).strip(" .")
+    if len(warn) > 44:
+        warn = warn[:41].rstrip() + "…"
+    return warn or "Check logs"
+
+
 def _extract_buylow_summary(content: str, symbol: Optional[str] = None) -> dict:
     all_lines = content.splitlines()
     sym = (symbol or "").strip().upper()
-    lines = _filter_lines_for_symbol(all_lines, sym) if sym else all_lines
+    symbol_lines = _filter_lines_for_symbol(all_lines, sym) if sym else all_lines
+
+    # Prefer symbol-specific context, but fall back to recent full context
+    # because some BuyLow lines may not repeat the symbol in the exact form.
+    lines = symbol_lines
+    if sym and not _pick_last_hold_like(lines, sym):
+        lines = all_lines[-120:]
 
     hold_raw = _pick_last_hold_like(lines, sym)
     skip_raw = _pick_last(lines, ["[SKIP]"])
     warn_raw = _pick_last(lines, ["[WARN]"])
     signal_raw = _pick_last(lines, ["SPY ", "QQQ ", "GLD ", "COST ", "TQQQ "])
+    trigger_raw = _pick_last(lines, ["[TRIGGER]", "[TRIGGER BUY]", "[PREVIEW-TRIGGER]", "[PREVIEW]"])
+    cap_raw = _pick_last(lines, ["[CAP]"])
+    spread_raw = _pick_last(lines, ["[OK]", "[SPREAD-BLOCK]"])
 
-    if hold_raw:
-        status = "HOLD"
+    raw_status = _detect_log_status(lines) if lines else "UNKNOWN"
+    if trigger_raw or raw_status in ("BUY", "BUY_SIGNAL"):
+        raw_status = "BUY_SIGNAL"
+    elif cap_raw:
+        raw_status = "CAP"
+    elif spread_raw.startswith("[SPREAD-BLOCK]"):
+        raw_status = "SPREAD_BLOCK"
     elif skip_raw:
-        status = "SKIP"
+        raw_status = "SKIP"
     elif warn_raw:
-        status = "WARN"
-    else:
-        status = _detect_log_status(lines) if lines else "UNKNOWN"
+        raw_status = "WARN"
+    elif hold_raw:
+        raw_status = "HOLD"
 
+    simple_status = _simple_buylow_status(raw_status)
     detected_symbol = sym or _detect_log_symbol(lines)
 
+    if simple_status == "READY":
+        display_text = "BUY signal"
+    elif simple_status == "BLOCKED":
+        display_text = _short_blocked_reason(lines)
+    elif simple_status == "CHECK":
+        display_text = _short_check_reason(lines)
+    else:
+        display_text = _clean_buylow_hold(hold_raw, detected_symbol) or "No signal yet"
+
     return {
-        "status": status,
+        "status": simple_status,
+        "raw_status": raw_status,
         "symbol": detected_symbol,
+        "display_text": display_text,
         "pass_line": _pick_last(all_lines, ["[PASS]"]),
         "account": _pick_last(all_lines, ["[ACCT]"]),
         "brake": _pick_last(all_lines, ["[BRAKE]"]),
-        "cap": _pick_last(lines, ["[CAP]"]),
+        "cap": cap_raw,
         "cap_detail": _pick_last(lines, ["[CAP-DETAIL]"]),
         "why": _pick_last(lines, ["[WHY]"]),
-        "spread": _pick_last(lines, ["[OK]", "[SPREAD-BLOCK]"]),
+        "spread": spread_raw,
         "hold": hold_raw,
-        "hold_text": _clean_buylow_hold(hold_raw, detected_symbol),
+        "hold_text": display_text,
         "skip": skip_raw,
         "warn": warn_raw,
-        "trigger": _pick_last(lines, ["[TRIGGER]", "[TRIGGER BUY]", "[PREVIEW-TRIGGER]"]),
+        "trigger": trigger_raw,
         "signal": signal_raw,
     }
 
@@ -1750,34 +1817,73 @@ def api_logs_latest(
 def api_logs_summary(
     symbol: Optional[str] = Query(default=None),
     max_chars: int = Query(default=30000, ge=1000, le=200000),
-    search_files: int = Query(default=10, ge=1, le=50),
+    search_files: int = Query(default=30, ge=1, le=100),
     x_api_key: Optional[str] = Header(default=None, alias="X-API-KEY"),
 ):
     require_api_key(x_api_key)
 
-    files = sorted(LOG_DIR.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True)
+    # Prefer real BuyLow run logs and ignore older helper/order logs that may
+    # also live in the same folder. This prevents the iPhone card from showing
+    # WAIT / No signal yet simply because the newest *.log was not a BuyLow log.
+    files = sorted(
+        [f for f in LOG_DIR.glob("buylow_*.log") if f.is_file() and f.stat().st_size > 0],
+        key=lambda f: f.stat().st_mtime,
+        reverse=True,
+    )
+
+    # Fallback only if the folder has no buylow_*.log files.
+    if not files:
+        files = sorted(
+            [f for f in LOG_DIR.glob("*.log") if f.is_file() and f.stat().st_size > 0],
+            key=lambda f: f.stat().st_mtime,
+            reverse=True,
+        )
+
     if not files:
         return {"ok": False, "error": f"no BuyLow logs found in {LOG_DIR}"}
 
     sym = symbol.strip().upper() if symbol else None
 
-    # For per-symbol cards, search a few recent logs so QQQ/SPY/GLD can still
-    # show their latest HOLD line even when the most recent log file/pass was
-    # for another symbol.
+    # For per-symbol cards, search recent BuyLow logs and strongly prefer a
+    # file that actually contains a HOLD/BUY/BLOCK/CHECK signal for that symbol.
     chosen_file = files[0]
     chosen_summary = None
+    fallback_summary = None
+    fallback_file = files[0]
 
     for f in files[:search_files]:
         content = _tail_text(f, max_chars=max_chars)
+        if sym and sym not in content.upper():
+            continue
+
         summary = _extract_buylow_summary(content, symbol=sym)
-        if not sym or summary.get("hold") or summary.get("status") not in ("UNKNOWN", ""):
-            chosen_file = f
-            chosen_summary = summary
-            break
+
+        # Keep the newest candidate as fallback, but do not stop on generic
+        # WAIT / No signal yet. Continue searching for a real symbol line.
+        if fallback_summary is None:
+            fallback_file = f
+            fallback_summary = summary
+
+        if not sym:
+            if summary.get("raw_status") not in ("UNKNOWN", ""):
+                chosen_file = f
+                chosen_summary = summary
+                break
+        else:
+            if summary.get("hold") or summary.get("raw_status") in (
+                "BUY", "BUY_SIGNAL", "CAP", "SPREAD_BLOCK", "SKIP", "WARN"
+            ):
+                chosen_file = f
+                chosen_summary = summary
+                break
 
     if chosen_summary is None:
-        content = _tail_text(chosen_file, max_chars=max_chars)
-        chosen_summary = _extract_buylow_summary(content, symbol=sym)
+        if fallback_summary is not None:
+            chosen_file = fallback_file
+            chosen_summary = fallback_summary
+        else:
+            content = _tail_text(chosen_file, max_chars=max_chars)
+            chosen_summary = _extract_buylow_summary(content, symbol=sym)
 
     return {
         "ok": True,
