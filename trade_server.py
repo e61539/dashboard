@@ -1639,7 +1639,14 @@ def _filter_lines_for_symbol(lines: list[str], symbol: Optional[str]) -> list[st
 
 
 def _clean_buylow_hold(line: str, symbol: str = "") -> str:
-    """Return a short one-line reason for the iPhone card."""
+    """Return a compact one-line reason for the iPhone card.
+
+    Examples:
+      [HOLD] QQQ strict-atr: ask 660.99 > target 625.36
+        -> 660.99→625.36 (-5.4%)
+      QQQ ask=660.99 target=625.36 -> hold
+        -> 660.99→625.36 (-5.4%)
+    """
     s = (line or "").strip()
     if not s:
         return ""
@@ -1654,16 +1661,22 @@ def _clean_buylow_hold(line: str, symbol: str = "") -> str:
     s = s.replace("strict-atr:", "")
 
     # Format examples:
-    #   ask 658.33 > target 625.36  ->  658.33 → 625.36
-    #   ask=658.33 target=625.36 -> hold  ->  658.33 → 625.36
+    #   ask 658.33 > target 625.36  ->  658.33→625.36 (-5.0%)
+    #   ask=658.33 target=625.36 -> hold  ->  658.33→625.36 (-5.0%)
     ask_match = re.search(r"ask[=\s]+([0-9.]+)", s, flags=re.IGNORECASE)
     target_match = re.search(r"target[=\s]+([0-9.]+)", s, flags=re.IGNORECASE)
     if ask_match and target_match:
-        s = f"{ask_match.group(1)} → {target_match.group(1)}"
+        ask = safe_float(ask_match.group(1))
+        target = safe_float(target_match.group(1))
+        if ask and target and ask > 0:
+            pct = ((target - ask) / ask) * 100.0
+            s = f"{ask:.2f}→{target:.2f} ({pct:.1f}%)"
+        else:
+            s = f"{ask_match.group(1)}→{target_match.group(1)}"
 
     s = re.sub(r"\s+", " ", s).strip(" .")
-    if len(s) > 44:
-        s = s[:41].rstrip() + "…"
+    if len(s) > 52:
+        s = s[:49].rstrip() + "…"
     return s
 
 
