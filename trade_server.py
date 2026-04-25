@@ -1529,6 +1529,292 @@ def confirm_order(
     return response
 
 
+# ============================================================
+# BuyLow Log API for iPhone UI
+# ============================================================
+
+LOG_DIR = Path(os.getenv("BUYLOW_LOG_DIR", r"C:\temp\logs_ira1"))
+
+
+def _latest_buylow_log_file() -> Optional[Path]:
+    """Return the newest BuyLow log file."""
+    patterns = ["buylow_*.log", "*.log"]
+    seen: set[Path] = set()
+    files: list[Path] = []
+
+    for pattern in patterns:
+        for f in LOG_DIR.glob(pattern):
+            if f.is_file() and f not in seen:
+                seen.add(f)
+                files.append(f)
+
+    files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+    return files[0] if files else None
+
+
+def _tail_text(path: Path, max_chars: int = 30000) -> str:
+    """Read only the tail of a log file for mobile-friendly responses."""
+    try:
+        txt = path.read_text(encoding="utf-8", errors="ignore")
+    except UnicodeDecodeError:
+        txt = path.read_text(encoding="utf-8-sig", errors="ignore")
+    return txt[-max_chars:]
+
+
+def _pick_last(lines: list[str], prefixes: list[str]) -> str:
+    for line in reversed(lines):
+        s = line.strip()
+        if any(s.startswith(p) for p in prefixes):
+            return s
+    return ""
+
+
+def _detect_log_status(lines: list[str]) -> str:
+    for line in reversed(lines):
+        s = line.strip()
+
+        if "[TRIGGER BUY]" in s or "Order submitted" in s or s.startswith("[PREVIEW]") or s.startswith("[PREVIEW-TRIGGER]"):
+            return "BUY"
+        if s.startswith("[CAP]"):
+            return "CAP"
+        if s.startswith("[SPREAD-BLOCK]"):
+            return "SPREAD_BLOCK"
+        if s.startswith("[HOLD]"):
+            return "HOLD"
+        if s.startswith("[SKIP]"):
+            return "SKIP"
+        if s.startswith("[WARN]"):
+            return "WARN"
+        if " -> BUY" in s:
+            return "BUY_SIGNAL"
+        if " -> hold" in s:
+            return "HOLD"
+
+    return "UNKNOWN"
+
+
+def _detect_log_symbol(lines: list[str]) -> str:
+    known = ["SPY", "QQQ", "GLD", "COST", "DIA", "NVDA", "AMZN", "DTE", "IBIT", "EETH", "TQQQ"]
+    for line in reversed(lines):
+        s = line.strip()
+        for sym in known:
+            if s.startswith(sym + " "):
+                return sym
+            if f" {sym} " in f" {s} ":
+                return sym
+    return ""
+
+
+def _line_mentions_symbol(line: str, symbol: str) -> bool:
+    """Return True when a log line belongs to the requested symbol."""
+    if not symbol:
+        return True
+
+    sym = symbol.strip().upper()
+    s = (line or "").upper()
+
+    # Common BuyLow formats:
+    #   QQQ ask=...
+    #   [HOLD] QQQ strict-atr: ...
+    #   [SKIP] QQQ ...
+    #   [WARN] QQQ: ...
+    patterns = [
+        rf"^\s*{re.escape(sym)}\b",
+        rf"\[{re.escape('HOLD')}\]\s+{re.escape(sym)}\b",
+        rf"\[{re.escape('SKIP')}\]\s+{re.escape(sym)}\b",
+        rf"\[{re.escape('WARN')}\]\s+{re.escape(sym)}\b",
+        rf"\[{re.escape('CAP')}\]\s+{re.escape(sym)}\b",
+        rf"\[{re.escape('OK')}\]\s+{re.escape(sym)}\b",
+        rf"\[{re.escape('SPREAD-BLOCK')}\]\s+{re.escape(sym)}\b",
+        rf"\b{re.escape(sym)}\b",
+    ]
+    return any(re.search(pat, s) for pat in patterns)
+
+
+def _filter_lines_for_symbol(lines: list[str], symbol: Optional[str]) -> list[str]:
+    if not symbol:
+        return lines
+    sym = symbol.strip().upper()
+    return [line for line in lines if _line_mentions_symbol(line, sym)]
+
+
+def _clean_buylow_hold(line: str, symbol: str = "") -> str:
+    """Make the HOLD line short enough for the iPhone card."""
+    s = (line or "").strip()
+    if not s:
+        return ""
+
+    sym = (symbol or "").strip().upper()
+
+    # Remove the noisy prefix but preserve the useful reason.
+    s = re.sub(r"^\[HOLD\]\s*", "", s, flags=re.IGNORECASE)
+    if sym:
+        s = re.sub(rf"^{re.escape(sym)}\s*", "", s, flags=re.IGNORECASE)
+
+    # Preferred format: '[HOLD] QQQ strict-atr: ask 658.33 > target 625.36.'
+    s = s.replace("strict-atr:", "")
+
+    # Headline fallback format: 'QQQ ask=... target=... -> hold'. Keep it short.
+    if "-> hold" in s.lower():
+        ask_match = re.search(r"ask=([0-9.]+)", s, flags=re.IGNORECASE)
+        target_match = re.search(r"target=([0-9.]+)", s, flags=re.IGNORECASE)
+        if ask_match and target_match:
+            s = f"ask {ask_match.group(1)} > target {target_match.group(1)}"
+
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    return s
+
+
+def _pick_last_hold_like(lines: list[str], symbol: Optional[str] = None) -> str:
+    """Find the latest HOLD-style line for a symbol.
+
+    Supports both formats produced by buylow_new.py:
+      [HOLD] QQQ strict-atr: ask 658.33 > target 625.36.
+      QQQ ask=... gate=max ... -> hold
+    """
+    sym = (symbol or "").strip().upper()
+    for line in reversed(lines):
+        s = (line or "").strip()
+        if not s:
+            continue
+        if sym and not _line_mentions_symbol(s, sym):
+            continue
+
+        lower = s.lower()
+        if "[hold]" in lower or "-> hold" in lower or " strict-atr:" in lower:
+            return s
+    return ""
+
+
+def _extract_buylow_summary(content: str, symbol: Optional[str] = None) -> dict:
+    all_lines = content.splitlines()
+    sym = (symbol or "").strip().upper()
+    lines = _filter_lines_for_symbol(all_lines, sym) if sym else all_lines
+
+    hold_raw = _pick_last_hold_like(lines, sym)
+    skip_raw = _pick_last(lines, ["[SKIP]"])
+    warn_raw = _pick_last(lines, ["[WARN]"])
+    signal_raw = _pick_last(lines, ["SPY ", "QQQ ", "GLD ", "COST ", "TQQQ "])
+
+    if hold_raw:
+        status = "HOLD"
+    elif skip_raw:
+        status = "SKIP"
+    elif warn_raw:
+        status = "WARN"
+    else:
+        status = _detect_log_status(lines) if lines else "UNKNOWN"
+
+    detected_symbol = sym or _detect_log_symbol(lines)
+
+    return {
+        "status": status,
+        "symbol": detected_symbol,
+        "pass_line": _pick_last(all_lines, ["[PASS]"]),
+        "account": _pick_last(all_lines, ["[ACCT]"]),
+        "brake": _pick_last(all_lines, ["[BRAKE]"]),
+        "cap": _pick_last(lines, ["[CAP]"]),
+        "cap_detail": _pick_last(lines, ["[CAP-DETAIL]"]),
+        "why": _pick_last(lines, ["[WHY]"]),
+        "spread": _pick_last(lines, ["[OK]", "[SPREAD-BLOCK]"]),
+        "hold": hold_raw,
+        "hold_text": _clean_buylow_hold(hold_raw, detected_symbol),
+        "skip": skip_raw,
+        "warn": warn_raw,
+        "trigger": _pick_last(lines, ["[TRIGGER]", "[TRIGGER BUY]", "[PREVIEW-TRIGGER]"]),
+        "signal": signal_raw,
+    }
+
+
+@app.get("/api/logs/latest")
+def api_logs_latest(
+    max_chars: int = Query(default=30000, ge=1000, le=200000),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-KEY"),
+):
+    require_api_key(x_api_key)
+
+    f = _latest_buylow_log_file()
+    if not f:
+        return {"ok": False, "error": f"no BuyLow logs found in {LOG_DIR}"}
+
+    content = _tail_text(f, max_chars=max_chars)
+    return {
+        "ok": True,
+        "file": f.name,
+        "path": str(f),
+        "content": content,
+    }
+
+
+@app.get("/api/logs/summary")
+def api_logs_summary(
+    symbol: Optional[str] = Query(default=None),
+    max_chars: int = Query(default=30000, ge=1000, le=200000),
+    search_files: int = Query(default=10, ge=1, le=50),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-KEY"),
+):
+    require_api_key(x_api_key)
+
+    files = sorted(LOG_DIR.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True)
+    if not files:
+        return {"ok": False, "error": f"no BuyLow logs found in {LOG_DIR}"}
+
+    sym = symbol.strip().upper() if symbol else None
+
+    # For per-symbol cards, search a few recent logs so QQQ/SPY/GLD can still
+    # show their latest HOLD line even when the most recent log file/pass was
+    # for another symbol.
+    chosen_file = files[0]
+    chosen_summary = None
+
+    for f in files[:search_files]:
+        content = _tail_text(f, max_chars=max_chars)
+        summary = _extract_buylow_summary(content, symbol=sym)
+        if not sym or summary.get("hold") or summary.get("status") not in ("UNKNOWN", ""):
+            chosen_file = f
+            chosen_summary = summary
+            break
+
+    if chosen_summary is None:
+        content = _tail_text(chosen_file, max_chars=max_chars)
+        chosen_summary = _extract_buylow_summary(content, symbol=sym)
+
+    return {
+        "ok": True,
+        "file": chosen_file.name,
+        "path": str(chosen_file),
+        "symbol": sym or "",
+        "summary": chosen_summary,
+    }
+
+
+@app.get("/api/logs/search")
+def api_logs_search(
+    symbol: str = Query(..., min_length=1),
+    max_files: int = Query(default=10, ge=1, le=50),
+    max_chars: int = Query(default=3000, ge=500, le=50000),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-KEY"),
+):
+    require_api_key(x_api_key)
+
+    sym = symbol.strip().upper()
+    files = sorted(LOG_DIR.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True)
+
+    results = []
+    for f in files[:max_files]:
+        txt = _tail_text(f, max_chars=max(max_chars * 4, 12000))
+        matching_lines = [line for line in txt.splitlines() if sym in line.upper()]
+        if matching_lines:
+            snippet = "\n".join(matching_lines[-40:])[-max_chars:]
+            results.append({
+                "file": f.name,
+                "path": str(f),
+                "summary": _extract_buylow_summary(txt, symbol=sym),
+                "snippet": snippet,
+            })
+
+    return {"ok": True, "symbol": sym, "matches": results}
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run("trade_server:app", host="127.0.0.1", port=8080, reload=False)
