@@ -26,8 +26,8 @@ from pydantic import BaseModel, Field, field_validator
 
 TRADE_API_KEY = os.getenv("TRADE_API_KEY", "").strip()
 
-TRADE_SCRIPT = Path(os.getenv("TRADE_SCRIPT", r"C:\Users\cheng_hamn078\Trade.py"))
-POSITIONS_SCRIPT = Path(os.getenv("POSITIONS_SCRIPT", r"C:\Users\cheng_hamn078\positions.py"))
+TRADE_SCRIPT = Path(os.getenv("TRADE_SCRIPT", r"C:\Users\cheng_hamn078\dashboard\Trade.py"))
+POSITIONS_SCRIPT = Path(os.getenv("POSITIONS_SCRIPT", r"C:\Users\cheng_hamn078\dashboard\positions.py"))
 DEFAULT_ACCT = os.getenv("TRADE_DEFAULT_ACCT", "IRA1").strip() or "IRA1"
 RISK_CONFIG_PATH = Path(os.getenv("RISK_CONFIG_PATH", r"C:\temp\risk_config.json"))
 
