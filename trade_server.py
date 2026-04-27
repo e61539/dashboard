@@ -35,6 +35,8 @@ QUOTE_TIMEOUT_SECONDS = 8
 PREVIEW_TTL_SECONDS = 300
 CONFIRM_CODE_LENGTH = 6
 SUBPROCESS_TIMEOUT_SECONDS = 45
+POSITIONS_CACHE_TTL_SECONDS = float(os.getenv("POSITIONS_CACHE_TTL_SECONDS", "15"))
+OPEN_ORDERS_CACHE_TTL_SECONDS = float(os.getenv("OPEN_ORDERS_CACHE_TTL_SECONDS", "10"))
 
 ALLOWED_SYMBOLS = {"SPY", "QQQ", "GLD", "TQQQ", "COST"}
 HARD_MAX_QTY_PER_ORDER = 25
@@ -43,6 +45,9 @@ HARD_MAX_NOTIONAL_PER_ORDER = 25000.0
 PENDING_PREVIEWS: Dict[str, dict] = {}
 PREVIEW_IDEMPOTENCY: Dict[str, dict] = {}
 CONFIRM_IDEMPOTENCY: Dict[str, dict] = {}
+
+_POSITIONS_PAYLOAD_CACHE: dict = {"ts": 0.0, "data": None}
+_OPEN_ORDERS_CACHE: dict = {"ts": 0.0, "data": None}
 
 _RISK_CONFIG_CACHE: dict = {}
 _RISK_CONFIG_MTIME: Optional[float] = None
@@ -175,6 +180,15 @@ def get_open_orders() -> list[dict]:
     """
     Return open/working broker orders from Trade.py.
     """
+    now = time.time()
+    cached_orders = _OPEN_ORDERS_CACHE.get("data")
+    if (
+        cached_orders is not None
+        and OPEN_ORDERS_CACHE_TTL_SECONDS > 0
+        and now - float(_OPEN_ORDERS_CACHE.get("ts") or 0.0) < OPEN_ORDERS_CACHE_TTL_SECONDS
+    ):
+        return cached_orders
+
     try:
         cmd = [
             sys.executable,
@@ -217,18 +231,26 @@ def get_open_orders() -> list[dict]:
             return []
 
         if isinstance(payload, list):
-            return [x for x in payload if isinstance(x, dict)]
+            orders = [x for x in payload if isinstance(x, dict)]
+            _OPEN_ORDERS_CACHE.update({"ts": now, "data": orders})
+            return orders
 
         if isinstance(payload, dict):
             if isinstance(payload.get("orders"), list):
-                return [x for x in payload["orders"] if isinstance(x, dict)]
+                orders = [x for x in payload["orders"] if isinstance(x, dict)]
+                _OPEN_ORDERS_CACHE.update({"ts": now, "data": orders})
+                return orders
 
             result_block = payload.get("result")
             if isinstance(result_block, dict) and isinstance(result_block.get("orders"), list):
-                return [x for x in result_block["orders"] if isinstance(x, dict)]
+                orders = [x for x in result_block["orders"] if isinstance(x, dict)]
+                _OPEN_ORDERS_CACHE.update({"ts": now, "data": orders})
+                return orders
 
             if isinstance(payload.get("data"), list):
-                return [x for x in payload["data"] if isinstance(x, dict)]
+                orders = [x for x in payload["data"] if isinstance(x, dict)]
+                _OPEN_ORDERS_CACHE.update({"ts": now, "data": orders})
+                return orders
 
         logger.warning("get_open_orders unexpected payload shape: %r", payload)
         return []
@@ -783,7 +805,17 @@ def resolve_estimated_price(symbol: str, cfg: dict) -> tuple[float, str]:
 # Positions helpers
 # ============================================================
 
-def run_positions_script() -> Dict[str, Any]:
+def run_positions_script(force_refresh: bool = False) -> Dict[str, Any]:
+    now = time.time()
+    cached_payload = _POSITIONS_PAYLOAD_CACHE.get("data")
+    if (
+        not force_refresh
+        and cached_payload is not None
+        and POSITIONS_CACHE_TTL_SECONDS > 0
+        and now - float(_POSITIONS_PAYLOAD_CACHE.get("ts") or 0.0) < POSITIONS_CACHE_TTL_SECONDS
+    ):
+        return cached_payload
+
     if not POSITIONS_SCRIPT.exists():
         raise HTTPException(
             status_code=500,
@@ -848,16 +880,20 @@ def run_positions_script() -> Dict[str, Any]:
                 detail="positions.py returned invalid positions payload"
             )
 
-        return {
+        parsed = {
             "positions": [p for p in positions if isinstance(p, dict)],
             "balances": payload.get("balances") if isinstance(payload.get("balances"), dict) else {},
         }
+        _POSITIONS_PAYLOAD_CACHE.update({"ts": time.time(), "data": parsed})
+        return parsed
 
     if isinstance(payload, list):
-        return {
+        parsed = {
             "positions": [p for p in payload if isinstance(p, dict)],
             "balances": {},
         }
+        _POSITIONS_PAYLOAD_CACHE.update({"ts": time.time(), "data": parsed})
+        return parsed
 
     raise HTTPException(
         status_code=500,
@@ -1151,13 +1187,14 @@ def health() -> dict:
 
 def get_positions(
     symbol: Optional[str] = Query(default=None),
+    refresh: bool = Query(default=False),
     x_api_key: Optional[str] = Header(default=None, alias="X-API-KEY"),
 ) -> PositionsResponse:
     require_api_key(x_api_key)
 
     requested_symbol = symbol.upper().strip() if symbol else None
 
-    payload = run_positions_script()
+    payload = run_positions_script(force_refresh=refresh)
     rows = payload.get("positions", [])
     balances = payload.get("balances", {}) or {}
 
@@ -1492,6 +1529,7 @@ def confirm_order(
 
     payload["confirmed"] = True
     payload["consumed"] = True
+    _OPEN_ORDERS_CACHE.update({"ts": 0.0, "data": None})
 
     response = ConfirmResponse(
         ok=True,

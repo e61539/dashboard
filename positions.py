@@ -86,8 +86,7 @@ def fetch_linked_accounts(client) -> List[Dict[str, str]]:
     return out
 
 
-def fetch_positions(client, acct_hash: str) -> List[Dict[str, Any]]:
-    resp = client.account_details(acct_hash, fields="positions").json()
+def parse_positions_response(resp: Dict[str, Any]) -> List[Dict[str, Any]]:
     sa = resp.get("securitiesAccount", {}) or {}
     positions = sa.get("positions", []) or []
 
@@ -121,6 +120,11 @@ def fetch_positions(client, acct_hash: str) -> List[Dict[str, Any]]:
     return out
 
 
+def fetch_positions(client, acct_hash: str) -> List[Dict[str, Any]]:
+    resp = client.account_details(acct_hash, fields="positions").json()
+    return parse_positions_response(resp)
+
+
 def fetch_quote_fields(client, symbol: str):
     """
     Best-effort only. If Schwab quote is slow/bad, positions still return.
@@ -135,8 +139,7 @@ def fetch_quote_fields(client, symbol: str):
         return float("nan"), float("nan")
 
 
-def fetch_account_balances(client, acct_hash: str) -> Dict[str, Optional[float]]:
-    resp = client.account_details(acct_hash).json()
+def parse_account_balances_response(resp: Dict[str, Any]) -> Dict[str, Optional[float]]:
     sa = resp.get("securitiesAccount", {}) or {}
 
     current = sa.get("currentBalances", {}) or {}
@@ -182,6 +185,16 @@ def fetch_account_balances(client, acct_hash: str) -> Dict[str, Optional[float]]
     }
 
 
+def fetch_account_balances(client, acct_hash: str) -> Dict[str, Optional[float]]:
+    resp = client.account_details(acct_hash).json()
+    return parse_account_balances_response(resp)
+
+
+def fetch_account_snapshot(client, acct_hash: str) -> tuple[List[Dict[str, Any]], Dict[str, Optional[float]]]:
+    resp = client.account_details(acct_hash, fields="positions").json()
+    return parse_positions_response(resp), parse_account_balances_response(resp)
+
+
 def add_optional_sum(base: Optional[float], inc: Optional[float]) -> Optional[float]:
     if base is None and inc is None:
         return None
@@ -212,13 +225,9 @@ def build_positions() -> Dict[str, Any]:
         acct_hash = acct["hash"]
 
         try:
-            rows = fetch_positions(client, acct_hash)
+            rows, balances = fetch_account_snapshot(client, acct_hash)
         except Exception:
             rows = []
-
-        try:
-            balances = fetch_account_balances(client, acct_hash)
-        except Exception:
             balances = {
                 "cash_available": None,
                 "settled_cash": None,
