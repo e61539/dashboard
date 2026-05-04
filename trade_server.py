@@ -1571,6 +1571,7 @@ def confirm_order(
 # BuyLow Log API for iPhone UI
 # ============================================================
 
+LOG_DIR = Path(os.getenv("BUYLOW_LOG_DIR", r"C:\users\hamn078\scripts\schwab-buy-low\runtime\logs"))
 LOG_DIR = Path(os.getenv("BUYLOW_LOG_DIR", r"C:\temp\logs_ira1"))
 
 

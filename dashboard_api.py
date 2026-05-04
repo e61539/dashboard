@@ -5,7 +5,10 @@ import os
 import re
 import ast
 import json
+import sys
 import time
+import threading
+from datetime import datetime, time as dtime
 from io import BytesIO
 
 import requests
@@ -18,6 +21,23 @@ from fastapi import Header, HTTPException
 app = FastAPI()
 
 TRADE_SERVER_BASE = os.getenv("TRADE_SERVER_BASE", "http://127.0.0.1:8080").rstrip("/")
+DEFAULT_CAPITAL_READINESS_FILE = (
+    r"C:\temp\capital_readiness.json"
+    if os.name == "nt"
+    else "/tmp/capital_readiness.json"
+)
+CAPITAL_READINESS_FILE = os.getenv("BUYLOW_CAPITAL_READINESS_FILE", DEFAULT_CAPITAL_READINESS_FILE)
+DEFAULT_CAPITAL_UTILIZATION_FILE = (
+    r"C:\temp\capital_utilization.json"
+    if os.name == "nt"
+    else "/tmp/capital_utilization.json"
+)
+CAPITAL_UTILIZATION_FILE = os.getenv("BUYLOW_CAPITAL_UTILIZATION_FILE", DEFAULT_CAPITAL_UTILIZATION_FILE)
+
+BUYLOW_LOG_CACHE_TTL_SEC = float(os.getenv("BUYLOW_LOG_CACHE_TTL_SEC", "25"))
+BUYLOW_LOG_TIMEOUT_SEC = float(os.getenv("BUYLOW_LOG_TIMEOUT_SEC", "8"))
+_buylow_log_cache = {"ts": 0.0, "data": None}
+_buylow_log_cache_lock = threading.Lock()
 
 # ====== CONFIG ======
 # Put a long random string here.
@@ -92,6 +112,101 @@ def run_position_one(symbol: str) -> dict:
         raise ValueError(f"Symbol {sym} not found in JSON output")
 
     return data[sym]
+
+# ====== CAPITAL READINESS HELPERS ======
+def empty_capital_readiness() -> dict:
+    return {
+        "mode": "advisory_only",
+        "generated_at": "",
+        "schwab_cash_available": 0,
+        "schwab_budget_remaining": 0,
+        "merrill_reserve_available": 0,
+        "merrill_reserve_configured": False,
+        "manual_action_required": False,
+        "blocked_symbols": [],
+        "is_stale": True,
+    }
+
+def read_json_file(path: str) -> dict:
+    try:
+        p = os.path.abspath(path)
+        if not os.path.exists(p):
+            return {}
+        with open(p, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def parse_iso_datetime(value: str):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+def is_market_hours(now: datetime) -> bool:
+    if now.weekday() >= 5:
+        return False
+    return dtime(9, 30) <= now.time() <= dtime(16, 0)
+
+def is_capital_readiness_stale(generated_at: str, stale_minutes: int = 30) -> bool:
+    generated = parse_iso_datetime(generated_at)
+    if generated is None:
+        return True
+    now = datetime.now(generated.tzinfo) if generated.tzinfo else datetime.now()
+    if not is_market_hours(now):
+        return False
+    return (now - generated).total_seconds() > stale_minutes * 60
+
+def load_capital_readiness() -> dict:
+    payload = read_json_file(CAPITAL_READINESS_FILE)
+    if not payload:
+        return empty_capital_readiness()
+
+    out = empty_capital_readiness()
+    out.update(payload)
+    out["mode"] = "advisory_only"
+    out["blocked_symbols"] = out.get("blocked_symbols") if isinstance(out.get("blocked_symbols"), list) else []
+    out["manual_action_required"] = bool(out.get("manual_action_required"))
+    out["merrill_reserve_configured"] = bool(out.get("merrill_reserve_configured"))
+    out["is_stale"] = is_capital_readiness_stale(str(out.get("generated_at") or ""))
+    return out
+
+def empty_capital_utilization() -> dict:
+    return {
+        "as_of": "",
+        "source": CAPITAL_UTILIZATION_FILE,
+        "source_stale": True,
+        "swvxx_cash_reserve": 0,
+        "account_total_value": 0,
+        "current_invested_value": 0,
+        "current_invested_pct": 0,
+        "target_deployment_low": 0,
+        "target_deployment_high": 0,
+        "remaining_to_deploy_low": 0,
+        "remaining_to_deploy_high": 0,
+        "symbols": [],
+        "deployment_schedule": [],
+        "warnings": ["Capital utilization file missing or invalid."],
+        "manual_actions_only": True,
+        "is_stale": True,
+    }
+
+def load_capital_utilization() -> dict:
+    payload = read_json_file(CAPITAL_UTILIZATION_FILE)
+    if not payload:
+        return empty_capital_utilization()
+
+    out = empty_capital_utilization()
+    out.update(payload)
+    out["symbols"] = out.get("symbols") if isinstance(out.get("symbols"), list) else []
+    out["deployment_schedule"] = out.get("deployment_schedule") if isinstance(out.get("deployment_schedule"), list) else []
+    out["warnings"] = out.get("warnings") if isinstance(out.get("warnings"), list) else []
+    out["manual_actions_only"] = True
+    out["is_stale"] = is_capital_readiness_stale(str(out.get("as_of") or ""))
+    return out
     
 # ====== MUTUAL FUND DIVIDEND (7-day yield) HELPERS ======
 MERRILL_RATE_SHEET_URL = os.environ.get(
@@ -324,6 +439,16 @@ def api_dividend(request: Request):
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
+@app.get("/api/capital-readiness")
+def api_capital_readiness(request: Request):
+    require_key(request)
+    return load_capital_readiness()
+
+@app.get("/api/capital/utilization")
+def api_capital_utilization(request: Request):
+    require_key(request)
+    return load_capital_utilization()
+
 
 from fastapi import Query
 
@@ -369,11 +494,49 @@ def api_positions(
 def api_buylow(request: Request):
     require_key(request)
 
+    now = time.time()
+    with _buylow_log_cache_lock:
+        cached = _buylow_log_cache.get("data")
+        cached_age = now - float(_buylow_log_cache.get("ts") or 0.0)
+        if cached is not None and cached_age < BUYLOW_LOG_CACHE_TTL_SEC:
+            out = dict(cached)
+            out["cached"] = True
+            out["stale"] = False
+            out["cache_age_sec"] = round(cached_age, 2)
+            print(f"[LOG_SUMMARY] cached elapsed_ms=0 age_sec={cached_age:.2f}")
+            return out
+
+    start = time.perf_counter()
     cmd = [sys.executable, r"C:\temp\parse_buylow_logs.py"]
 
-    result = subprocess.run(cmd, capture_output=True, text=True)
-
-    return json.loads(result.stdout)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=BUYLOW_LOG_TIMEOUT_SEC)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or result.stdout or "parser failed").strip())
+        data = json.loads(result.stdout)
+        data["cached"] = False
+        data["stale"] = False
+        data["elapsed_ms"] = round(elapsed_ms, 1)
+        with _buylow_log_cache_lock:
+            _buylow_log_cache["ts"] = time.time()
+            _buylow_log_cache["data"] = data
+        print(f"[LOG_SUMMARY] generated elapsed_ms={elapsed_ms:.1f} count={data.get('count')}")
+        return data
+    except Exception as e:
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        with _buylow_log_cache_lock:
+            cached = _buylow_log_cache.get("data")
+            cached_age = time.time() - float(_buylow_log_cache.get("ts") or 0.0)
+        print(f"[LOG_SUMMARY] stale elapsed_ms={elapsed_ms:.1f} error={e}")
+        if cached is not None:
+            out = dict(cached)
+            out["cached"] = True
+            out["stale"] = True
+            out["cache_age_sec"] = round(cached_age, 2)
+            out["error"] = str(e)
+            return out
+        return {"ok": False, "stale": True, "cached": False, "error": str(e), "entries": [], "count": 0}
 
 @app.get("/api/ping")
 def api_ping():
